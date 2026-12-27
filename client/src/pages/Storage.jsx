@@ -23,7 +23,9 @@ import {
   Modal,
   Spinner,
   StatusPill,
+  TaskProgress,
 } from '../components/ui.jsx';
+import { newTaskClientId, useTaskProgress } from '../hooks/useTaskProgress.js';
 
 export default function Storage() {
   const toast = useToast();
@@ -41,6 +43,8 @@ export default function Storage() {
   const [isoUrl, setIsoUrl] = useState('');
   const [isoUrlName, setIsoUrlName] = useState('');
   const [urlBusy, setUrlBusy] = useState(false);
+  const [urlTaskClientId, setUrlTaskClientId] = useState(null);
+  const urlTask = useTaskProgress(urlTaskClientId, 'iso-download');
   const inputRef = useRef(null);
   const xhrRef = useRef(null);
 
@@ -125,10 +129,13 @@ export default function Storage() {
       return;
     }
     setUrlBusy(true);
+    const clientId = newTaskClientId();
+    setUrlTaskClientId(clientId);
     try {
       const result = await api.post('/api/host/isos/url', {
         url,
         name: isoUrlName.trim() || undefined,
+        clientId,
       });
       toast.success(`${result.iso?.name || 'ISO'} downloaded to the ISO library`);
       setUrlOpen(false);
@@ -140,6 +147,7 @@ export default function Storage() {
       toast.error(err.message, { title: 'Download failed' });
     } finally {
       setUrlBusy(false);
+      setUrlTaskClientId(null);
     }
   };
 
@@ -539,11 +547,15 @@ export default function Storage() {
                 disabled={urlBusy}
               />
             </Field>
+            {urlBusy && (
+              <TaskProgress task={urlTask} label="Starting ISO download…" />
+            )}
             <div className="console-hint">
               <Disc3 size={14} />
               <span>
-                Download progress is tracked in the host Tasks log. Keep this dialog open until the
-                download finishes.
+                {urlBusy
+                  ? 'Keep this dialog open until the download finishes.'
+                  : 'The download starts as soon as you confirm. Progress is shown here and in the host Tasks log.'}
               </span>
             </div>
           </form>

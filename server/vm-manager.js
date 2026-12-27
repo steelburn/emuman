@@ -27,6 +27,7 @@ import {
 } from './env.js';
 
 const HZ = 100;
+const SUPPORTED_DISK_FORMATS = new Set(['qcow2', 'raw', 'vmdk', 'vdi', 'vhdx', 'vpc', 'qed']);
 const isLinux = process.platform === 'linux';
 const KVM_AVAILABLE = fs.existsSync('/dev/kvm');
 
@@ -42,6 +43,11 @@ function readFileIfExists(file, max = 1024 * 1024) {
   } catch {
     return '';
   }
+}
+
+function diskPath(vmId, disk) {
+  if (disk?.external && disk.externalPath) return disk.externalPath;
+  return vmPath(vmId, disk.file);
 }
 
 function isPidAlive(pid, vmId = null) {
@@ -555,7 +561,7 @@ export class VMManager extends EventEmitter {
 
     let sataPort = 0;
     vm.disks.forEach((disk, index) => {
-      const file = path.join(dir, disk.file);
+      const file = diskPath(vm.id, disk);
       if (!fs.existsSync(file)) return;
       const driveId = `drive${index}`;
       const idx = diskBoot ? bootIndex++ : 0;
@@ -1316,6 +1322,7 @@ export class VMManager extends EventEmitter {
       title: `Download disk for ${vm.name}`,
       vmId: id,
       user,
+      clientId: options.clientId,
     });
     const diskId = crypto.randomBytes(4).toString('hex');
     const downloadPath = vmPath(id, `disk-${diskId}.download`);
@@ -1328,18 +1335,16 @@ export class VMManager extends EventEmitter {
       const result = await downloadToFile(options.url, downloadPath, {
         maxBytes: 64 * 1024 ** 3,
         onProgress: (received, total) => {
-          if (!total) return;
-          const pct = Math.min(99, Math.floor((received / total) * 100));
-          if (pct === lastPct) return;
+          const pct = total ? Math.min(99, Math.floor((received / total) * 100)) : 0;
+          if (total && pct === lastPct) return;
           lastPct = pct;
-          store.updateTask(task, { progress: pct });
+          store.updateTask(task, { progress: pct, bytes: received, totalBytes: total || null });
         },
       });
 
       const info = await this.diskInfo(downloadPath);
       const format = String(info?.format || '').toLowerCase();
-      const supported = new Set(['qcow2', 'raw', 'vmdk', 'vdi', 'vhdx', 'vpc', 'qed']);
-      if (!info || !supported.has(format)) {
+      if (!info || !SUPPORTED_DISK_FORMATS.has(format)) {
         throw httpError(400, info ? `Unsupported disk image format "${info.format}"` : 'Downloaded file is not a valid disk image');
       }
       const virtualSize = Number(info.virtualSize) || 0;
@@ -1403,6 +1408,226 @@ export class VMManager extends EventEmitter {
     }
   }
 
+  async addDiskFromUpload(id, options = {}, { user = null } = {}) {
+    const vm = this.getVm(id);
+    if (!vm) throw httpError(404, 'Virtual machine not found');
+    const tempPath = String(options.tempPath || '');
+    if (!tempPath) throw httpError(400, 'Uploaded file is missing');
+    const rt = this.runtime(id);
+    const isRunning = ['running', 'paused'].includes(rt.status);
+    const requestedBus = options.bus === 'sata' ? 'sata' : 'virtio';
+    if (isRunning && requestedBus === 'sata') {
+      throw httpError(409, 'Stop the VM before adding a SATA disk');
+    }
+
+    const info = await this.diskInfo(tempPath);
+    const format = String(info?.format || '').toLowerCase();
+    if (!info || !SUPPORTED_DISK_FORMATS.has(format)) {
+      throw httpError(
+        400,
+        info
+          ? `Unsupported disk image format "${info.format}"`
+          : 'Uploaded file is not a valid disk image',
+      );
+    }
+    const virtualSize = Number(info.virtualSize) || 0;
+    const sizeGB = Math.max(1, Math.ceil(virtualSize / 1024 ** 3));
+    const diskId = crypto.randomBytes(4).toString('hex');
+    const file = `disk-${diskId}.${format}`;
+    const finalPath = vmPath(id, file);
+    let moved = false;
+    let blockNodeAdded = false;
+    let deviceAdded = false;
+
+    try {
+      await fsp.mkdir(vmDir(id), { recursive: true });
+      await fsp.rename(tempPath, finalPath);
+      moved = true;
+      this.diskCache.delete(tempPath);
+      this.diskCache.delete(finalPath);
+
+      const disk = { id: diskId, file, format, bus: requestedBus, sizeGB };
+      if (options.filename) {
+        const uploadedFrom = path.basename(String(options.filename)).slice(0, 160);
+        if (uploadedFrom) disk.uploadedFrom = uploadedFrom;
+      }
+
+      if (isRunning) {
+        const node = `emuman-${diskId}`;
+        try {
+          await rt.qmp.execute('blockdev-add', {
+            node,
+            driver: format,
+            file: { driver: 'file', filename: finalPath },
+          });
+          blockNodeAdded = true;
+          await rt.qmp.execute('device_add', {
+            driver: 'virtio-blk-pci',
+            id: `disk-${diskId}`,
+            drive: node,
+            serial: diskId,
+          });
+          deviceAdded = true;
+        } catch (err) {
+          throw httpError(409, `Could not hot-plug uploaded disk: ${err.message}`);
+        }
+      }
+
+      vm.disks.push(disk);
+      await this.persist(vm);
+      store.addEvent({
+        action: 'disk.upload',
+        message: `${vm.name}: uploaded disk ${file} (${format}, ${sizeGB} GB)`,
+        vmId: id,
+        user,
+      });
+      this.broadcast('vms-changed', {});
+      return disk;
+    } catch (err) {
+      if (deviceAdded) {
+        await rt?.qmp?.execute('device_del', { id: `disk-${diskId}` }).catch(() => {});
+      }
+      if (blockNodeAdded) {
+        await rt?.qmp?.execute('blockdev-del', { node: `emuman-${diskId}` }).catch(() => {});
+      }
+      vm.disks = vm.disks.filter((d) => d.id !== diskId);
+      if (moved) await fsp.rm(finalPath, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  async addExistingDisk(id, options = {}, { user = null } = {}) {
+    const vm = this.getVm(id);
+    if (!vm) throw httpError(404, 'Virtual machine not found');
+    const rawPath = String(options.path || '').trim();
+    if (!rawPath) throw httpError(400, 'A disk image path is required');
+    if (rawPath.includes('\0')) throw httpError(400, 'Invalid disk image path');
+    if (!path.isAbsolute(rawPath)) {
+      throw httpError(400, 'Enter an absolute path to the disk image on the host');
+    }
+    const sourcePath = path.resolve(rawPath);
+    let stat;
+    try {
+      stat = await fsp.stat(sourcePath);
+    } catch {
+      throw httpError(404, `Disk image not found: ${sourcePath}`);
+    }
+    if (!stat.isFile()) throw httpError(400, 'The disk image path is not a regular file');
+
+    const rt = this.runtime(id);
+    const isRunning = ['running', 'paused'].includes(rt.status);
+    const requestedBus = options.bus === 'sata' ? 'sata' : 'virtio';
+    if (isRunning && requestedBus === 'sata') {
+      throw httpError(409, 'Stop the VM before adding a SATA disk');
+    }
+    const mode = options.mode === 'import' ? 'import' : 'connect';
+
+    for (const existing of vm.disks) {
+      if (path.resolve(diskPath(id, existing)) === sourcePath) {
+        throw httpError(409, 'That disk is already attached to this virtual machine');
+      }
+    }
+
+    const info = await this.diskInfo(sourcePath);
+    const format = String(info?.format || '').toLowerCase();
+    if (!info || !SUPPORTED_DISK_FORMATS.has(format)) {
+      throw httpError(
+        400,
+        info ? `Unsupported disk image format "${info.format}"` : 'File is not a valid disk image',
+      );
+    }
+    const virtualSize = Number(info.virtualSize) || 0;
+    const sizeGB = Math.max(1, Math.ceil(virtualSize / 1024 ** 3));
+
+    const task = store.createTask({
+      kind: mode === 'import' ? 'disk-import' : 'disk-attach',
+      title: `${mode === 'import' ? 'Import' : 'Attach'} disk for ${vm.name}`,
+      vmId: id,
+      user,
+    });
+    const diskId = crypto.randomBytes(4).toString('hex');
+    let finalPath = sourcePath;
+    let copied = false;
+    let blockNodeAdded = false;
+    let deviceAdded = false;
+    try {
+      if (mode === 'import') {
+        await fsp.mkdir(vmDir(id), { recursive: true });
+        const file = `disk-${diskId}.${format}`;
+        finalPath = vmPath(id, file);
+        store.taskLog(task, `Copying ${sourcePath} → ${file}`);
+        await runCommand('cp', ['--reflink=auto', '--sparse=always', sourcePath, finalPath], {
+          timeoutMs: 12 * 60 * 60 * 1000,
+        });
+        copied = true;
+        this.diskCache.delete(finalPath);
+      }
+
+      const file = path.basename(finalPath);
+      const disk = { id: diskId, file, format, bus: requestedBus, sizeGB };
+      if (mode === 'connect') {
+        disk.external = true;
+        disk.externalPath = sourcePath;
+      } else {
+        disk.importedFrom = sourcePath;
+      }
+
+      if (isRunning) {
+        const node = `emuman-${diskId}`;
+        try {
+          await rt.qmp.execute('blockdev-add', {
+            node,
+            driver: format,
+            file: { driver: 'file', filename: finalPath },
+          });
+          blockNodeAdded = true;
+          await rt.qmp.execute('device_add', {
+            driver: 'virtio-blk-pci',
+            id: `disk-${diskId}`,
+            drive: node,
+            serial: diskId,
+          });
+          deviceAdded = true;
+        } catch (err) {
+          throw httpError(409, `Could not hot-plug disk: ${err.message}`);
+        }
+      }
+
+      vm.disks.push(disk);
+      await this.persist(vm);
+      store.taskLog(
+        task,
+        `${isRunning ? 'Hot-plugged' : 'Attached'} ${file} (${format}, ${sizeGB} GB, ${mode === 'import' ? 'imported' : 'connected in place'})`,
+      );
+      store.addEvent({
+        action: mode === 'import' ? 'disk.import' : 'disk.attach',
+        message: `${vm.name}: ${mode === 'import' ? 'imported' : 'connected'} existing disk ${file} (${format}, ${sizeGB} GB)`,
+        vmId: id,
+        user,
+      });
+      store.finishTask(
+        task,
+        'success',
+        mode === 'import' ? 'Disk imported and attached' : 'Existing disk attached',
+      );
+      this.broadcast('task', { task });
+      this.broadcast('vms-changed', {});
+      return disk;
+    } catch (err) {
+      if (deviceAdded) {
+        await rt?.qmp?.execute('device_del', { id: `disk-${diskId}` }).catch(() => {});
+      }
+      if (blockNodeAdded) {
+        await rt?.qmp?.execute('blockdev-del', { node: `emuman-${diskId}` }).catch(() => {});
+      }
+      vm.disks = vm.disks.filter((d) => d.id !== diskId);
+      if (copied) await fsp.rm(finalPath, { force: true }).catch(() => {});
+      store.finishTask(task, 'error', err.message);
+      this.broadcast('task', { task });
+      throw err;
+    }
+  }
+
   async removeDisk(id, diskId, { deleteFile = false, user = null } = {}) {
     const vm = this.getVm(id);
     if (!vm) throw httpError(404, 'Virtual machine not found');
@@ -1414,10 +1639,16 @@ export class VMManager extends EventEmitter {
     if (!disk) throw httpError(404, 'Disk not found');
     vm.disks = vm.disks.filter((d) => d.id !== diskId);
     await this.persist(vm);
-    if (deleteFile) {
-      await fsp.rm(vmPath(id, disk.file), { force: true }).catch(() => {});
+    if (deleteFile && !disk.external) {
+      await fsp.rm(diskPath(id, disk), { force: true }).catch(() => {});
+      this.diskCache.delete(diskPath(id, disk));
     }
-    store.addEvent({ action: 'disk.remove', message: `${vm.name}: removed disk ${disk.id}`, vmId: id, user });
+    store.addEvent({
+      action: 'disk.remove',
+      message: `${vm.name}: ${disk.external ? 'detached' : 'removed'} disk ${disk.file}`,
+      vmId: id,
+      user,
+    });
     this.broadcast('vms-changed', {});
     return { ok: true };
   }
@@ -1432,7 +1663,7 @@ export class VMManager extends EventEmitter {
     const disk = vm.disks.find((d) => d.id === diskId);
     if (!disk) throw httpError(404, 'Disk not found');
     const size = clampInt(sizeGB, 1, 65536, disk.sizeGB);
-    await runCommand('qemu-img', ['resize', vmPath(id, disk.file), `${size}G`]);
+    await runCommand('qemu-img', ['resize', diskPath(id, disk), `${size}G`]);
     disk.sizeGB = size;
     await this.persist(vm);
     this.diskCache.clear();
@@ -1444,10 +1675,11 @@ export class VMManager extends EventEmitter {
   async diskUsage(vm) {
     const out = [];
     for (const disk of vm.disks) {
-      const info = await this.diskInfo(vmPath(vm.id, disk.file));
+      const file = diskPath(vm.id, disk);
+      const info = await this.diskInfo(file);
       out.push({
         ...disk,
-        path: vmPath(vm.id, disk.file),
+        path: file,
         actualSize: info?.actualSize ?? null,
         virtualSize: info?.virtualSize ?? disk.sizeGB * 1024 ** 3,
         snapshots: info?.snapshots ?? 0,
@@ -1468,7 +1700,7 @@ export class VMManager extends EventEmitter {
     }
     const disk = vm.disks.find((d) => d.format === 'qcow2');
     if (!disk) return [];
-    return this.qemuImgSnapshots(vmPath(id, disk.file));
+    return this.qemuImgSnapshots(diskPath(id, disk));
   }
 
   async qemuImgSnapshots(file) {
@@ -1503,7 +1735,7 @@ export class VMManager extends EventEmitter {
         store.taskLog(task, 'QEMU savevm completed (disk + VM state)');
       } else {
         for (const disk of qcow2Disks) {
-          await runCommand('qemu-img', ['snapshot', '-c', name, vmPath(id, disk.file)]);
+          await runCommand('qemu-img', ['snapshot', '-c', name, diskPath(id, disk)]);
           store.taskLog(task, `Snapshot written to ${disk.file}`);
         }
       }
@@ -1544,7 +1776,7 @@ export class VMManager extends EventEmitter {
       } else {
         const qcow2Disks = vm.disks.filter((d) => (d.format || 'qcow2') === 'qcow2');
         for (const disk of qcow2Disks) {
-          await runCommand('qemu-img', ['snapshot', '-d', name, vmPath(id, disk.file)]);
+          await runCommand('qemu-img', ['snapshot', '-d', name, diskPath(id, disk)]);
         }
       }
     } catch (err) {
@@ -1572,12 +1804,18 @@ export class VMManager extends EventEmitter {
     try {
       const disks = [];
       for (const disk of source.disks) {
-        const src = vmPath(id, disk.file);
+        const src = diskPath(id, disk);
         if (!fs.existsSync(src)) continue;
         const diskId = crypto.randomBytes(4).toString('hex');
         const file = `disk-${diskId}.qcow2`;
         await runCommand('qemu-img', ['convert', '-O', 'qcow2', src, path.join(dir, file)]);
-        disks.push({ ...disk, id: diskId, file });
+        disks.push({
+          id: diskId,
+          file,
+          format: 'qcow2',
+          bus: disk.bus,
+          sizeGB: disk.sizeGB,
+        });
         store.taskLog(task, `Copied ${disk.file} → ${file}`);
       }
       if (source.firmware === 'efi') {

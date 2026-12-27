@@ -125,15 +125,18 @@ class Store extends EventEmitter {
     return this.db.events.slice(-limit).reverse();
   }
 
-  createTask({ kind, title, vmId, user }) {
+  createTask({ kind, title, vmId, user, clientId = null }) {
     const task = {
       id: crypto.randomUUID(),
       kind,
       title,
       vmId: vmId || null,
       user: user || null,
+      clientId: typeof clientId === 'string' && clientId ? clientId.slice(0, 100) : null,
       status: 'running',
       progress: 0,
+      bytes: 0,
+      totalBytes: null,
       logs: [],
       startedAt: Date.now(),
       endedAt: null,

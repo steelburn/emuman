@@ -390,10 +390,30 @@ export default function HostPage() {
                       />
                       <span className="task-title">{task.title}</span>
                       <span className="muted-2 tiny nowrap">
+                        {task.status === 'running' && task.totalBytes
+                          ? `${Math.round(task.progress || 0)}% · `
+                          : ''}
                         {timeAgo(task.startedAt)}
                         {task.endedAt ? ` · ${((task.endedAt - task.startedAt) / 1000).toFixed(1)}s` : ''}
                       </span>
                     </div>
+                    {task.status === 'running' && (
+                      <div className="mt-8" style={{ maxWidth: 360 }}>
+                        <Meter
+                          value={task.progress || 0}
+                          max={100}
+                          thin
+                          indeterminate={!task.totalBytes}
+                          tone="blue"
+                        />
+                        {task.bytes > 0 && (
+                          <div className="tiny muted-2 mt-8">
+                            {formatBytes(task.bytes)}
+                            {task.totalBytes ? ` / ${formatBytes(task.totalBytes)}` : ' downloaded'}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </summary>
                   <div className="task-log">
                     {(task.logs || []).map((l) => l.line).join('\n') || 'No log output.'}

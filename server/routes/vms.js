@@ -1,7 +1,14 @@
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import crypto from 'node:crypto';
+import { pipeline } from 'node:stream/promises';
 import { vmManager, httpError, clampInt } from '../vm-manager.js';
+import { vmDir, vmPath } from '../env.js';
 import { store, encryptSecret } from '../store.js';
 import { requirePermission } from '../permissions.js';
 import { log } from '../log.js';
+
+const MAX_DISK_UPLOAD_BYTES = 64 * 1024 ** 3;
 
 function present(vm) {
   const rt = vmManager.runtime(vm.id) || {};
@@ -181,6 +188,54 @@ export default async function vmRoutes(app) {
 
   app.post('/:id/disks/url', { preHandler: requirePermission('vm.manage') }, async (req, reply) => {
     const disk = await vmManager.addDiskFromUrl(req.params.id, req.body || {}, {
+      user: req.user.username,
+    });
+    reply.code(201);
+    return { disk };
+  });
+
+  app.post('/:id/disks/upload', { preHandler: requirePermission('vm.manage') }, async (req, reply) => {
+    const vm = vmManager.getVm(req.params.id);
+    if (!vm) return reply.code(404).send({ error: 'Virtual machine not found' });
+    const bus = req.query?.bus === 'sata' ? 'sata' : 'virtio';
+    let file;
+    try {
+      file = await req.file({ limits: { fileSize: MAX_DISK_UPLOAD_BYTES } });
+    } catch (err) {
+      return reply.code(400).send({ error: `Upload failed: ${err.message}` });
+    }
+    if (!file) return reply.code(400).send({ error: 'No file provided' });
+    await fsp.mkdir(vmDir(vm.id), { recursive: true });
+    const tempPath = vmPath(vm.id, `disk-${crypto.randomBytes(4).toString('hex')}.upload`);
+    try {
+      await pipeline(file.file, fs.createWriteStream(tempPath, { mode: 0o644 }));
+      if (file.file.truncated) {
+        await fsp.rm(tempPath, { force: true });
+        return reply.code(413).send({ error: 'Disk image exceeds the upload size limit' });
+      }
+      const stat = await fsp.stat(tempPath);
+      if (!stat.size) {
+        await fsp.rm(tempPath, { force: true });
+        return reply.code(400).send({ error: 'Uploaded file is empty' });
+      }
+      const disk = await vmManager.addDiskFromUpload(
+        vm.id,
+        { tempPath, filename: file.filename, bus, size: stat.size },
+        { user: req.user.username },
+      );
+      reply.code(201);
+      return { disk };
+    } catch (err) {
+      await fsp.rm(tempPath, { force: true }).catch(() => {});
+      if (err.code === 'FST_REQ_FILE_TOO_LARGE') {
+        return reply.code(413).send({ error: 'Disk image exceeds the upload size limit' });
+      }
+      throw err;
+    }
+  });
+
+  app.post('/:id/disks/existing', { preHandler: requirePermission('vm.manage') }, async (req, reply) => {
+    const disk = await vmManager.addExistingDisk(req.params.id, req.body || {}, {
       user: req.user.username,
     });
     reply.code(201);

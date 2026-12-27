@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Disc3,
@@ -10,6 +10,7 @@ import {
   Plus,
   RefreshCw,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { api } from '../../lib/api.js';
 import { formatBytes, isoName } from '../../lib/format.js';
@@ -24,7 +25,9 @@ import {
   Segmented,
   Select,
   Spinner,
+  TaskProgress,
 } from '../../components/ui.jsx';
+import { newTaskClientId, useTaskProgress } from '../../hooks/useTaskProgress.js';
 
 export default function VmDisks({ vm, detail, running, onChanged }) {
   const toast = useToast();
@@ -39,12 +42,23 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
   const [newDisk, setNewDisk] = useState({ sizeGB: 20, bus: 'virtio' });
   const [diskSource, setDiskSource] = useState('blank');
   const [diskUrl, setDiskUrl] = useState('');
+  const [existingPath, setExistingPath] = useState('');
+  const [existingMode, setExistingMode] = useState('connect');
+  const [urlTaskClientId, setUrlTaskClientId] = useState(null);
+  const urlTask = useTaskProgress(urlTaskClientId, 'disk-download');
+  const [uploadFile, setUploadFile] = useState(null);
+  const [uploading, setUploading] = useState(null);
+  const uploadXhrRef = useRef(null);
   const [isoChoice, setIsoChoice] = useState(vm.cdrom || '');
   const [bootFrom, setBootFrom] = useState(vm.bootFrom || 'disk');
 
   useEffect(() => {
     setDisks(detail?.disks || []);
   }, [detail?.disks]);
+
+  useEffect(() => {
+    return () => uploadXhrRef.current?.abort();
+  }, []);
 
   const loadIsos = useCallback(async () => {
     try {
@@ -76,7 +90,17 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
     setNewDisk({ sizeGB: 20, bus: 'virtio' });
     setDiskSource('blank');
     setDiskUrl('');
+    setExistingPath('');
+    setExistingMode('connect');
+    setUploadFile(null);
+    setUploading(null);
     setAddOpen(true);
+  };
+
+  const cancelUpload = () => {
+    uploadXhrRef.current?.abort();
+    uploadXhrRef.current = null;
+    setUploading(null);
   };
 
   const addDisk = async (e) => {
@@ -84,15 +108,106 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
     if (busy === 'add') return;
     setBusy('add');
     try {
+      if (diskSource === 'upload') {
+        if (!uploadFile) {
+          toast.error('Choose a disk image file to upload');
+          return;
+        }
+        setUploading({
+          name: uploadFile.name,
+          progress: 0,
+          loaded: 0,
+          total: uploadFile.size || 0,
+          status: 'uploading',
+        });
+        const data = await new Promise((resolve, reject) => {
+          const form = new FormData();
+          form.append('file', uploadFile, uploadFile.name);
+          const xhr = new XMLHttpRequest();
+          uploadXhrRef.current = xhr;
+          xhr.open('POST', `/api/vms/${vm.id}/disks/upload?bus=${encodeURIComponent(newDisk.bus)}`);
+          xhr.withCredentials = true;
+          xhr.upload.onprogress = (e) => {
+            const total = e.lengthComputable ? e.total : uploadFile.size || 0;
+            const progress = total ? Math.min(99, (e.loaded / total) * 100) : 0;
+            setUploading({
+              name: uploadFile.name,
+              progress,
+              loaded: e.loaded,
+              total,
+              status: 'uploading',
+            });
+          };
+          xhr.upload.onload = () => {
+            setUploading((prev) =>
+              prev ? { ...prev, progress: 100, status: 'processing' } : prev,
+            );
+          };
+          xhr.onload = () => {
+            let payload = null;
+            try {
+              payload = JSON.parse(xhr.responseText);
+            } catch {
+              /* ignore */
+            }
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve(payload || {});
+            } else {
+              reject(new Error(payload?.error || `Upload failed (${xhr.status})`));
+            }
+          };
+          xhr.onerror = () => reject(new Error('Network error while uploading'));
+          xhr.onabort = () => {
+            const err = new Error('Upload cancelled');
+            err.cancelled = true;
+            reject(err);
+          };
+          xhr.send(form);
+        });
+        toast.success(`Uploaded disk image and attached it as ${newDisk.bus}`, {
+          title: data?.disk?.format ? `Detected ${data.disk.format} image` : undefined,
+        });
+        setAddOpen(false);
+        setUploadFile(null);
+        setUploading(null);
+        await onChanged?.();
+        setTimeout(onChanged, 900);
+        return;
+      }
+      if (diskSource === 'existing') {
+        const imagePath = existingPath.trim();
+        if (!imagePath) {
+          toast.error('Enter the path to an existing disk image on the host');
+          return;
+        }
+        await api.post(`/api/vms/${vm.id}/disks/existing`, {
+          path: imagePath,
+          mode: existingMode,
+          bus: newDisk.bus,
+        });
+        toast.success(
+          existingMode === 'import'
+            ? `Imported disk image as ${newDisk.bus}`
+            : `Connected existing disk as ${newDisk.bus}`,
+        );
+        setAddOpen(false);
+        setExistingPath('');
+        await onChanged?.();
+        setTimeout(onChanged, 900);
+        return;
+      }
       if (diskSource === 'url') {
         const url = diskUrl.trim();
         if (!/^https?:\/\//i.test(url)) {
           toast.error('Enter an http:// or https:// URL');
           return;
         }
+        const clientId = newTaskClientId();
+        setUrlTaskClientId(clientId);
         await api.post(`/api/vms/${vm.id}/disks/url`, {
           url,
           bus: newDisk.bus,
+          clientId,
         });
         toast.success(`Downloaded disk image and attached it as ${newDisk.bus}`);
         setAddOpen(false);
@@ -110,21 +225,46 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
       await onChanged?.();
       setTimeout(onChanged, 900);
     } catch (err) {
+      if (diskSource === 'upload' && err.cancelled) {
+        setUploading(null);
+        return;
+      }
+      if (diskSource === 'upload') {
+        setUploading((prev) =>
+          prev ? { ...prev, status: 'error', message: err.message } : prev,
+        );
+      }
       toast.error(err.message, {
-        title: diskSource === 'url' ? 'Could not download disk' : 'Could not add disk',
+        title:
+          diskSource === 'url'
+            ? 'Could not download disk'
+            : diskSource === 'existing'
+              ? existingMode === 'import'
+                ? 'Could not import disk'
+                : 'Could not connect disk'
+              : diskSource === 'upload'
+                ? 'Could not upload disk'
+                : 'Could not add disk',
       });
     } finally {
+      uploadXhrRef.current = null;
       setBusy(null);
+      setUrlTaskClientId(null);
     }
   };
 
   const removeDisk = async (disk) => {
-    const ok = await confirm({
-      title: `Remove ${disk.file}?`,
-      message: running
+    const message = disk.external
+      ? running
+        ? 'Detach this directly connected disk from the running machine. The original file is not copied or deleted.'
+        : `Detach this directly connected disk from the machine. The original file at ${disk.externalPath || disk.path} will not be deleted.`
+      : running
         ? 'Detach this disk from the running machine and delete the qcow2 file. Data on the disk will be lost.'
-        : 'Detach this disk and delete its qcow2 file from the host. Data will be lost.',
-      confirmLabel: 'Remove disk',
+        : 'Detach this disk and delete its qcow2 file from the host. Data will be lost.';
+    const ok = await confirm({
+      title: `${disk.external ? 'Detach' : 'Remove'} ${disk.file}?`,
+      message,
+      confirmLabel: disk.external ? 'Detach disk' : 'Remove disk',
       danger: true,
     });
     if (!ok) return;
@@ -135,7 +275,7 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
     setBusy(`remove:${disk.id}`);
     try {
       await api.del(`/api/vms/${vm.id}/disks/${disk.id}`);
-      toast.success(`${disk.file} removed`);
+      toast.success(`${disk.file} ${disk.external ? 'detached' : 'removed'}`);
       await refreshAll();
     } catch (err) {
       toast.error(err.message, { title: 'Remove failed' });
@@ -230,6 +370,9 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
                   {disk.file}
                   <span className="badge accent">{disk.bus}</span>
                   <span className="badge">{disk.format || 'qcow2'}</span>
+                  {disk.external && <span className="badge blue">direct</span>}
+                  {disk.importedFrom && <span className="badge">imported</span>}
+                  {disk.uploadedFrom && <span className="badge">uploaded</span>}
                   {disk.boot && <span className="badge blue">boot</span>}
                 </div>
                 <div className="disk-sub">
@@ -386,9 +529,15 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
         <Modal
           title="Add virtual disk"
           subtitle={
-            diskSource === 'url'
-              ? `Download a disk image into ${vm.name} and attach it.`
-              : `Attach a new qcow2 volume to ${vm.name}.`
+            diskSource === 'upload'
+              ? `Upload a disk image into ${vm.name}'s data directory and attach it.`
+              : diskSource === 'url'
+                ? `Download a disk image into ${vm.name} and attach it.`
+                : diskSource === 'existing'
+                  ? existingMode === 'import'
+                    ? `Copy an existing disk image into ${vm.name}'s data directory and attach it.`
+                    : `Connect an existing disk image in place to ${vm.name}.`
+                  : `Attach a new qcow2 volume to ${vm.name}.`
           }
           icon={<Plus size={17} />}
           onClose={() => {
@@ -402,16 +551,35 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
               <button
                 className="btn btn-primary"
                 onClick={addDisk}
-                disabled={busy === 'add' || (diskSource === 'url' && !diskUrl.trim())}
+                disabled={
+                  busy === 'add' ||
+                  (diskSource === 'url' && !diskUrl.trim()) ||
+                  (diskSource === 'existing' && !existingPath.trim()) ||
+                  (diskSource === 'upload' && !uploadFile)
+                }
               >
                 {busy === 'add' ? (
                   <Spinner size={14} />
                 ) : diskSource === 'url' ? (
                   <Download size={14} />
+                ) : diskSource === 'existing' ? (
+                  <HardDrive size={14} />
+                ) : diskSource === 'upload' ? (
+                  <Upload size={14} />
                 ) : (
                   <Plus size={14} />
                 )}{' '}
-                {diskSource === 'url' ? 'Download & attach' : 'Create disk'}
+                {diskSource === 'upload'
+                  ? uploading?.status === 'processing'
+                    ? 'Processing…'
+                    : 'Upload & attach'
+                  : diskSource === 'url'
+                    ? 'Download & attach'
+                    : diskSource === 'existing'
+                      ? existingMode === 'import'
+                        ? 'Import & attach'
+                        : 'Connect disk'
+                      : 'Create disk'}
               </button>
             </>
           }
@@ -423,10 +591,89 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
               onChange={setDiskSource}
               options={[
                 { value: 'blank', label: 'New blank disk', icon: <Plus size={12} /> },
+                { value: 'upload', label: 'Upload file', icon: <Upload size={12} /> },
                 { value: 'url', label: 'Download from URL', icon: <Download size={12} /> },
+                { value: 'existing', label: 'Existing disk', icon: <HardDrive size={12} /> },
               ]}
             />
-            {diskSource === 'url' ? (
+            {diskSource === 'upload' ? (
+              <>
+                <Field
+                  label="Disk image file"
+                  hint="qcow2, raw/img, vmdk, vdi, vhdx, vpc or qed — up to 64 GB. The format is detected automatically."
+                  required
+                >
+                  <input
+                    className="input"
+                    type="file"
+                    accept=".qcow2,.raw,.img,.vmdk,.vdi,.vhdx,.vpc,.qed"
+                    onChange={(e) => {
+                      setUploadFile(e.target.files?.[0] || null);
+                      setUploading(null);
+                    }}
+                    disabled={busy === 'add'}
+                  />
+                </Field>
+                {uploadFile && !uploading && (
+                  <div className="tiny muted-2">
+                    {uploadFile.name} · {formatBytes(uploadFile.size)}
+                  </div>
+                )}
+                <Field label="Bus" hint={running ? 'Only virtio supports hot-plug' : undefined}>
+                  <Select
+                    value={newDisk.bus}
+                    onChange={(bus) => setNewDisk((d) => ({ ...d, bus }))}
+                    options={[
+                      { value: 'virtio', label: 'VirtIO (recommended)' },
+                      { value: 'sata', label: 'SATA / AHCI' },
+                    ]}
+                    disabled={running || busy === 'add'}
+                  />
+                </Field>
+                {uploading && (
+                  <div className="upload-progress">
+                    <div className="lbl">
+                      <span className="truncate" style={{ maxWidth: 420 }}>
+                        {uploading.name}
+                      </span>
+                      <span className="mono">
+                        {uploading.status === 'uploading'
+                          ? `${uploading.progress.toFixed(0)}%`
+                          : uploading.status === 'processing'
+                            ? 'processing…'
+                            : uploading.status === 'error'
+                              ? uploading.message || 'failed'
+                              : 'uploaded'}
+                      </span>
+                    </div>
+                    <Meter
+                      value={uploading.progress}
+                      max={100}
+                      thin
+                      tone={uploading.status === 'error' ? 'danger' : 'blue'}
+                    />
+                    {uploading.total > 0 && (
+                      <div className="tiny muted-2 mt-8">
+                        {formatBytes(uploading.loaded || 0)} / {formatBytes(uploading.total)}
+                      </div>
+                    )}
+                    {uploading.status === 'uploading' && (
+                      <button type="button" className="link-btn danger mt-8" onClick={cancelUpload}>
+                        Cancel upload
+                      </button>
+                    )}
+                  </div>
+                )}
+                <div className="console-hint">
+                  <Info size={14} />
+                  <span>
+                    {running
+                      ? 'The uploaded image is hot-plugged into the running machine as a virtio disk.'
+                      : 'The image is uploaded into the VM directory and attached. Disk size and format are detected automatically.'}
+                  </span>
+                </div>
+              </>
+            ) : diskSource === 'url' ? (
               <>
                 <Field
                   label="Disk image URL"
@@ -454,12 +701,64 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
                     disabled={running || busy === 'add'}
                   />
                 </Field>
+                {busy === 'add' && (
+                  <TaskProgress task={urlTask} label="Starting disk download…" />
+                )}
                 <div className="console-hint">
                   <Info size={14} />
                   <span>
                     {running
                       ? 'The downloaded image is hot-plugged into the running machine as a virtio disk.'
                       : 'The image is downloaded into the VM directory and attached. Disk size and format are detected automatically.'}
+                  </span>
+                </div>
+              </>
+            ) : diskSource === 'existing' ? (
+              <>
+                <Field
+                  label="Disk image path on host"
+                  hint="Absolute path to a qcow2, raw, vmdk, vdi or vhdx image on the server"
+                  required
+                >
+                  <input
+                    className="input"
+                    type="text"
+                    value={existingPath}
+                    onChange={(e) => setExistingPath(e.target.value)}
+                    placeholder="/var/lib/vms/old-disk.qcow2"
+                    disabled={busy === 'add'}
+                    autoFocus
+                  />
+                </Field>
+                <Field label="Attachment mode">
+                  <Segmented
+                    size="sm"
+                    value={existingMode}
+                    onChange={setExistingMode}
+                    options={[
+                      { value: 'connect', label: 'Connect directly' },
+                      { value: 'import', label: 'Import (copy)' },
+                    ]}
+                  />
+                </Field>
+                <Field label="Bus" hint={running ? 'Only virtio supports hot-plug' : undefined}>
+                  <Select
+                    value={newDisk.bus}
+                    onChange={(bus) => setNewDisk((d) => ({ ...d, bus }))}
+                    options={[
+                      { value: 'virtio', label: 'VirtIO (recommended)' },
+                      { value: 'sata', label: 'SATA / AHCI' },
+                    ]}
+                    disabled={running || busy === 'add'}
+                  />
+                </Field>
+                <div className="console-hint">
+                  <Info size={14} />
+                  <span>
+                    {existingMode === 'import'
+                      ? `The image is copied into ${vm.name}'s data directory and attached. The original file stays untouched.`
+                      : 'The image is used in place at its current location. It is not copied, and detaching will not delete the original file.'}
+                    {running ? ' The disk is hot-plugged as a virtio device.' : ''}
                   </span>
                 </div>
               </>

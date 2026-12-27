@@ -39,6 +39,8 @@ and Portainer, without the libvirt stack.
 ### Storage
 - qcow2 disk creation, thin provisioning, grow-only resize.
 - Hot-plug virtio disks into running guests through QMP.
+- Attach existing host disk images directly or import (copy) them into a VM's data directory.
+- Upload qcow2, raw, vmdk, vdi, vhdx, vpc and qed disk images directly into a VM.
 - ISO library with streaming upload, attach/detach and in-use protection.
 - Per-VM and host-wide capacity reporting (qemu-img info, `statfs`).
 
@@ -260,7 +262,7 @@ All endpoints below (except health/auth entry points) require the session cookie
 | `GET/PATCH/DELETE /api/vms/:id` | Detail / edit / delete |
 | `POST /api/vms/:id/action` | `start`, `shutdown`, `stop`, `reboot`, `pause`, `resume` |
 | `GET /api/vms/:id/console` | VNC/SSH/serial connection info |
-| `POST /api/vms/:id/disks` · `POST .../disks/url` · `DELETE /disks/:diskId` · `POST .../resize` | Disk operations (blank or downloaded from URL) |
+| `POST /api/vms/:id/disks` · `POST .../disks/upload` · `POST .../disks/url` · `POST .../disks/existing` · `DELETE /disks/:diskId` · `POST .../resize` | Disk operations (blank, uploaded, downloaded from URL, or existing host image connected in place or imported) |
 | `GET/POST/DELETE /api/vms/:id/snapshots` | Snapshots (+ `/restore`) |
 | `POST /api/vms/:id/clone` | Clone a stopped VM |
 | `GET /api/vms/:id/logs?type=qemu\|serial` | Tail logs |

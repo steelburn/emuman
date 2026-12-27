@@ -114,7 +114,7 @@ export default async function hostRoutes(app) {
   });
 
   app.post('/isos/url', { preHandler: requirePermission('iso.manage') }, async (req, reply) => {
-    const { url, name } = req.body || {};
+    const { url, name, clientId } = req.body || {};
     let filename;
     try {
       filename = isoNameFromRequest(name, url);
@@ -128,17 +128,17 @@ export default async function hostRoutes(app) {
       kind: 'iso-download',
       title: `Download ${path.basename(dest)} from URL`,
       user: req.user.username,
+      clientId,
     });
     let lastPct = -1;
     try {
       const result = await downloadToFile(url, dest, {
         maxBytes: MAX_ISO_BYTES,
         onProgress: (received, total) => {
-          if (!total) return;
-          const pct = Math.min(99, Math.floor((received / total) * 100));
-          if (pct === lastPct) return;
+          const pct = total ? Math.min(99, Math.floor((received / total) * 100)) : 0;
+          if (total && pct === lastPct) return;
           lastPct = pct;
-          store.updateTask(task, { progress: pct });
+          store.updateTask(task, { progress: pct, bytes: received, totalBytes: total || null });
         },
       });
       vmManager._isoCount = (await vmManager.scanIsos()).length;

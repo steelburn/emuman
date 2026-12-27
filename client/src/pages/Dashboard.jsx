@@ -326,8 +326,24 @@ export default function Dashboard() {
                         {task.status}
                       </span>
                       <span className="task-title">{task.title}</span>
-                      <span className="muted-2 tiny nowrap">{timeAgo(task.startedAt)}</span>
+                      <span className="muted-2 tiny nowrap">
+                        {task.status === 'running' && task.totalBytes
+                          ? `${Math.round(task.progress || 0)}% · `
+                          : ''}
+                        {timeAgo(task.startedAt)}
+                      </span>
                     </div>
+                    {task.status === 'running' && (
+                      <div className="mt-8">
+                        <Meter
+                          value={task.progress || 0}
+                          max={100}
+                          thin
+                          indeterminate={!task.totalBytes}
+                          tone="blue"
+                        />
+                      </div>
+                    )}
                     {task.logs?.length > 0 && <div className="task-log">{task.logs.map((l) => l.line).join('\n')}</div>}
                   </div>
                 ))}

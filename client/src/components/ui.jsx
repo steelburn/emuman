@@ -7,7 +7,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Copy, Eye, EyeOff, Loader2, X } from 'lucide-react';
-import { copyText } from '../lib/format.js';
+import { copyText, formatBytes } from '../lib/format.js';
 
 const STATUS_META = {
   running: { label: 'Running', tone: 'ok' },
@@ -195,7 +195,7 @@ export function Sparkline({ data = [], height = 46, stroke = 'var(--accent)', fi
   );
 }
 
-export function Meter({ value, max = 100, tone = 'accent', label, right, thin = false }) {
+export function Meter({ value, max = 100, tone = 'accent', label, right, thin = false, indeterminate = false }) {
   const ratio = Math.max(0, Math.min(1, max > 0 ? Number(value) / Number(max) : 0));
   return (
     <div className={`meter-wrap ${thin ? 'thin' : ''}`}>
@@ -205,9 +205,50 @@ export function Meter({ value, max = 100, tone = 'accent', label, right, thin = 
           <span className="mono">{right}</span>
         </div>
       )}
-      <div className="meter">
-        <div className={`meter-fill tone-${tone}`} style={{ width: `${ratio * 100}%` }} />
+      <div className={`meter ${indeterminate ? 'indeterminate' : ''}`}>
+        <div
+          className={`meter-fill tone-${tone}`}
+          style={indeterminate ? undefined : { width: `${ratio * 100}%` }}
+        />
       </div>
+    </div>
+  );
+}
+
+export function TaskProgress({ task, label = 'Starting…' }) {
+  const status = task?.status || 'running';
+  const progress = Math.max(0, Math.min(100, Number(task?.progress) || 0));
+  const bytes = Number(task?.bytes) || 0;
+  const totalBytes = Number(task?.totalBytes) || 0;
+  const indeterminate = status === 'running' && !totalBytes;
+  const detail =
+    status === 'error'
+      ? task?.logs?.[task.logs.length - 1]?.line || 'Failed'
+      : status === 'success'
+        ? 'Completed'
+        : totalBytes > 0
+          ? `${formatBytes(bytes)} / ${formatBytes(totalBytes)}`
+          : bytes > 0
+            ? `${formatBytes(bytes)} downloaded`
+            : '';
+  return (
+    <div className="upload-progress">
+      <div className="lbl">
+        <span className="truncate" style={{ maxWidth: 420 }}>
+          {task?.title || label}
+        </span>
+        <span className="mono">
+          {status === 'error' ? 'failed' : status === 'success' ? '100%' : `${progress}%`}
+        </span>
+      </div>
+      <Meter
+        value={progress}
+        max={100}
+        thin
+        indeterminate={indeterminate}
+        tone={status === 'error' ? 'danger' : status === 'success' ? 'accent' : 'blue'}
+      />
+      {detail && <div className="tiny muted-2 mt-8">{detail}</div>}
     </div>
   );
 }

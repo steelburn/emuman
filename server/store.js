@@ -157,6 +157,13 @@ class Store extends EventEmitter {
     this.emit('task', task);
   }
 
+  updateTask(task, patch = {}) {
+    if (!task) return;
+    Object.assign(task, patch);
+    this.save();
+    this.emit('task', task);
+  }
+
   finishTask(task, status, line) {
     if (!task) return;
     task.status = status;

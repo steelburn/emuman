@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Database,
   Disc3,
+  Download,
   HardDrive,
   RefreshCw,
   Server,
@@ -14,7 +15,15 @@ import { useToast } from '../context/ToastContext.jsx';
 import { useData } from '../context/DataContext.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { formatBytes, formatGB } from '../lib/format.js';
-import { CopyButton, EmptyState, Meter, Spinner, StatusPill } from '../components/ui.jsx';
+import {
+  CopyButton,
+  EmptyState,
+  Field,
+  Meter,
+  Modal,
+  Spinner,
+  StatusPill,
+} from '../components/ui.jsx';
 
 export default function Storage() {
   const toast = useToast();
@@ -28,6 +37,10 @@ export default function Storage() {
   const [upload, setUpload] = useState(null);
   const [dragging, setDragging] = useState(false);
   const [deleting, setDeleting] = useState(null);
+  const [urlOpen, setUrlOpen] = useState(false);
+  const [isoUrl, setIsoUrl] = useState('');
+  const [isoUrlName, setIsoUrlName] = useState('');
+  const [urlBusy, setUrlBusy] = useState(false);
   const inputRef = useRef(null);
   const xhrRef = useRef(null);
 
@@ -103,6 +116,33 @@ export default function Storage() {
     setUpload(null);
   };
 
+  const downloadIsoFromUrl = async (e) => {
+    e?.preventDefault?.();
+    if (!canManage || urlBusy) return;
+    const url = isoUrl.trim();
+    if (!/^https?:\/\//i.test(url)) {
+      toast.error('Enter an http:// or https:// URL');
+      return;
+    }
+    setUrlBusy(true);
+    try {
+      const result = await api.post('/api/host/isos/url', {
+        url,
+        name: isoUrlName.trim() || undefined,
+      });
+      toast.success(`${result.iso?.name || 'ISO'} downloaded to the ISO library`);
+      setUrlOpen(false);
+      setIsoUrl('');
+      setIsoUrlName('');
+      await load();
+      refreshHost();
+    } catch (err) {
+      toast.error(err.message, { title: 'Download failed' });
+    } finally {
+      setUrlBusy(false);
+    }
+  };
+
   const deleteIso = async (iso) => {
     const ok = await confirm({
       title: `Delete ${iso.name}?`,
@@ -153,9 +193,18 @@ export default function Storage() {
             {loading ? <Spinner size={14} /> : <RefreshCw size={14} />} Refresh
           </button>
           {canManage && (
-            <button className="btn btn-primary" onClick={() => inputRef.current?.click()} disabled={upload?.status === 'uploading'}>
-              <Upload size={14} /> Upload ISO
-            </button>
+            <>
+              <button
+                className="btn btn-ghost"
+                onClick={() => setUrlOpen(true)}
+                disabled={urlBusy}
+              >
+                <Download size={14} /> ISO from URL
+              </button>
+              <button className="btn btn-primary" onClick={() => inputRef.current?.click()} disabled={upload?.status === 'uploading'}>
+                <Upload size={14} /> Upload ISO
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -228,9 +277,18 @@ export default function Storage() {
           <span className="muted">{(data?.isos || []).length} files</span>
           <div className="card-head-actions">
             {canManage && (
-              <button className="btn btn-sm" onClick={() => inputRef.current?.click()} disabled={upload?.status === 'uploading'}>
-                <Upload size={13} /> Upload
-              </button>
+              <>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => setUrlOpen(true)}
+                  disabled={urlBusy}
+                >
+                  <Download size={13} /> From URL
+                </button>
+                <button className="btn btn-sm" onClick={() => inputRef.current?.click()} disabled={upload?.status === 'uploading'}>
+                  <Upload size={13} /> Upload
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -439,6 +497,58 @@ export default function Storage() {
         Disk sizes are read with <code>qemu-img info</code> and cached for 15 seconds. Values for
         running machines may lag slightly.
       </div>
+
+      {urlOpen && (
+        <Modal
+          title="Download ISO from URL"
+          subtitle="The server fetches the image straight into the ISO library (up to 32 GB)."
+          icon={<Download size={17} />}
+          onClose={() => {
+            if (!urlBusy) setUrlOpen(false);
+          }}
+          footer={
+            <>
+              <button className="btn btn-ghost" onClick={() => setUrlOpen(false)} disabled={urlBusy}>
+                Cancel
+              </button>
+              <button className="btn btn-primary" onClick={downloadIsoFromUrl} disabled={urlBusy || !isoUrl.trim()}>
+                {urlBusy ? <Spinner size={14} /> : <Download size={14} />} Download ISO
+              </button>
+            </>
+          }
+        >
+          <form className="form-stack" onSubmit={downloadIsoFromUrl}>
+            <Field label="Image URL" hint="Direct http:// or https:// link to an .iso or .img file" required>
+              <input
+                className="input"
+                type="url"
+                value={isoUrl}
+                onChange={(e) => setIsoUrl(e.target.value)}
+                placeholder="https://example.com/distro.iso"
+                disabled={urlBusy}
+                autoFocus
+              />
+            </Field>
+            <Field label="File name (optional)" hint="Defaults to the file name in the URL">
+              <input
+                className="input"
+                type="text"
+                value={isoUrlName}
+                onChange={(e) => setIsoUrlName(e.target.value)}
+                placeholder="distro.iso"
+                disabled={urlBusy}
+              />
+            </Field>
+            <div className="console-hint">
+              <Disc3 size={14} />
+              <span>
+                Download progress is tracked in the host Tasks log. Keep this dialog open until the
+                download finishes.
+              </span>
+            </div>
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }

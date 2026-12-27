@@ -3,6 +3,7 @@ import {
   Check,
   Disc3,
   DiscAlbum,
+  Download,
   HardDrive,
   Info,
   Maximize2,
@@ -36,6 +37,8 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
   const [resizeDisk, setResizeDisk] = useState(null);
   const [resizeSize, setResizeSize] = useState(0);
   const [newDisk, setNewDisk] = useState({ sizeGB: 20, bus: 'virtio' });
+  const [diskSource, setDiskSource] = useState('blank');
+  const [diskUrl, setDiskUrl] = useState('');
   const [isoChoice, setIsoChoice] = useState(vm.cdrom || '');
   const [bootFrom, setBootFrom] = useState(vm.bootFrom || 'disk');
 
@@ -69,10 +72,35 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
     await loadIsos();
   };
 
+  const openAddModal = () => {
+    setNewDisk({ sizeGB: 20, bus: 'virtio' });
+    setDiskSource('blank');
+    setDiskUrl('');
+    setAddOpen(true);
+  };
+
   const addDisk = async (e) => {
-    e.preventDefault();
+    e?.preventDefault?.();
+    if (busy === 'add') return;
     setBusy('add');
     try {
+      if (diskSource === 'url') {
+        const url = diskUrl.trim();
+        if (!/^https?:\/\//i.test(url)) {
+          toast.error('Enter an http:// or https:// URL');
+          return;
+        }
+        await api.post(`/api/vms/${vm.id}/disks/url`, {
+          url,
+          bus: newDisk.bus,
+        });
+        toast.success(`Downloaded disk image and attached it as ${newDisk.bus}`);
+        setAddOpen(false);
+        setDiskUrl('');
+        await onChanged?.();
+        setTimeout(onChanged, 900);
+        return;
+      }
       await api.post(`/api/vms/${vm.id}/disks`, {
         sizeGB: Number(newDisk.sizeGB),
         bus: newDisk.bus,
@@ -82,7 +110,9 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
       await onChanged?.();
       setTimeout(onChanged, 900);
     } catch (err) {
-      toast.error(err.message, { title: 'Could not add disk' });
+      toast.error(err.message, {
+        title: diskSource === 'url' ? 'Could not download disk' : 'Could not add disk',
+      });
     } finally {
       setBusy(null);
     }
@@ -177,7 +207,7 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
             <button className="btn btn-sm btn-ghost" onClick={refreshAll} disabled={loading}>
               <RefreshCw size={13} /> Refresh
             </button>
-            <button className="btn btn-sm btn-primary" onClick={() => setAddOpen(true)}>
+            <button className="btn btn-sm btn-primary" onClick={openAddModal}>
               <Plus size={13} /> Add disk
             </button>
           </div>
@@ -355,55 +385,122 @@ export default function VmDisks({ vm, detail, running, onChanged }) {
       {addOpen && (
         <Modal
           title="Add virtual disk"
-          subtitle={`Attach a new qcow2 volume to ${vm.name}.`}
+          subtitle={
+            diskSource === 'url'
+              ? `Download a disk image into ${vm.name} and attach it.`
+              : `Attach a new qcow2 volume to ${vm.name}.`
+          }
           icon={<Plus size={17} />}
-          onClose={() => setAddOpen(false)}
+          onClose={() => {
+            if (busy !== 'add') setAddOpen(false);
+          }}
           footer={
             <>
-              <button className="btn btn-ghost" onClick={() => setAddOpen(false)}>
+              <button className="btn btn-ghost" onClick={() => setAddOpen(false)} disabled={busy === 'add'}>
                 Cancel
               </button>
-              <button className="btn btn-primary" onClick={addDisk} disabled={busy === 'add'}>
-                {busy === 'add' ? <Spinner size={14} /> : <Plus size={14} />} Create disk
+              <button
+                className="btn btn-primary"
+                onClick={addDisk}
+                disabled={busy === 'add' || (diskSource === 'url' && !diskUrl.trim())}
+              >
+                {busy === 'add' ? (
+                  <Spinner size={14} />
+                ) : diskSource === 'url' ? (
+                  <Download size={14} />
+                ) : (
+                  <Plus size={14} />
+                )}{' '}
+                {diskSource === 'url' ? 'Download & attach' : 'Create disk'}
               </button>
             </>
           }
         >
           <form className="form-stack" onSubmit={addDisk}>
-            <div className="form-grid">
-              <Field label="Size" hint="GiB, thin-provisioned">
-                <div className="number-inline">
+            <Segmented
+              size="sm"
+              value={diskSource}
+              onChange={setDiskSource}
+              options={[
+                { value: 'blank', label: 'New blank disk', icon: <Plus size={12} /> },
+                { value: 'url', label: 'Download from URL', icon: <Download size={12} /> },
+              ]}
+            />
+            {diskSource === 'url' ? (
+              <>
+                <Field
+                  label="Disk image URL"
+                  hint="Direct http:// or https:// link to a qcow2, raw, vmdk, vdi or vhdx image"
+                  required
+                >
                   <input
                     className="input"
-                    type="number"
-                    min={1}
-                    max={16384}
-                    value={newDisk.sizeGB}
-                    onChange={(e) => setNewDisk((d) => ({ ...d, sizeGB: e.target.value }))}
+                    type="url"
+                    value={diskUrl}
+                    onChange={(e) => setDiskUrl(e.target.value)}
+                    placeholder="https://example.com/cloud-image.qcow2"
+                    disabled={busy === 'add'}
+                    autoFocus
                   />
-                  <span className="muted-2 small">GB</span>
+                </Field>
+                <Field label="Bus" hint={running ? 'Only virtio supports hot-plug' : undefined}>
+                  <Select
+                    value={newDisk.bus}
+                    onChange={(bus) => setNewDisk((d) => ({ ...d, bus }))}
+                    options={[
+                      { value: 'virtio', label: 'VirtIO (recommended)' },
+                      { value: 'sata', label: 'SATA / AHCI' },
+                    ]}
+                    disabled={running || busy === 'add'}
+                  />
+                </Field>
+                <div className="console-hint">
+                  <Info size={14} />
+                  <span>
+                    {running
+                      ? 'The downloaded image is hot-plugged into the running machine as a virtio disk.'
+                      : 'The image is downloaded into the VM directory and attached. Disk size and format are detected automatically.'}
+                  </span>
                 </div>
-              </Field>
-              <Field label="Bus" hint={running ? 'Only virtio supports hot-plug' : undefined}>
-                <Select
-                  value={newDisk.bus}
-                  onChange={(bus) => setNewDisk((d) => ({ ...d, bus }))}
-                  options={[
-                    { value: 'virtio', label: 'VirtIO (recommended)' },
-                    { value: 'sata', label: 'SATA / AHCI' },
-                  ]}
-                  disabled={running}
-                />
-              </Field>
-            </div>
-            <div className="console-hint">
-              <Info size={14} />
-              <span>
-                {running
-                  ? 'The disk will be created and hot-plugged into the running machine.'
-                  : 'The disk is created immediately and attached on the next boot.'}
-              </span>
-            </div>
+              </>
+            ) : (
+              <>
+                <div className="form-grid">
+                  <Field label="Size" hint="GiB, thin-provisioned">
+                    <div className="number-inline">
+                      <input
+                        className="input"
+                        type="number"
+                        min={1}
+                        max={16384}
+                        value={newDisk.sizeGB}
+                        onChange={(e) => setNewDisk((d) => ({ ...d, sizeGB: e.target.value }))}
+                      />
+                      <span className="muted-2 small">GB</span>
+                    </div>
+                  </Field>
+                  <Field label="Bus" hint={running ? 'Only virtio supports hot-plug' : undefined}>
+                    <Select
+                      value={newDisk.bus}
+                      onChange={(bus) => setNewDisk((d) => ({ ...d, bus }))}
+                      options={[
+                        { value: 'virtio', label: 'VirtIO (recommended)' },
+                        { value: 'sata', label: 'SATA / AHCI' },
+                      ]}
+                      disabled={running}
+                    />
+                  </Field>
+                </div>
+                <div className="console-hint">
+                  <Info size={14} />
+                  <span>
+                    {running
+                      ? 'The disk will be created and hot-plugged into the running machine.'
+                      : 'The disk is created immediately and attached on the next boot.'}
+                  </span>
+                </div>
+              </>
+            )}
           </form>
         </Modal>
       )}

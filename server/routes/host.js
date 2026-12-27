@@ -8,12 +8,44 @@ import { store } from '../store.js';
 import { requirePermission } from '../permissions.js';
 import { log } from '../log.js';
 import { paths, VERSION } from '../env.js';
+import { downloadToFile, downloadError, parseDownloadUrl } from '../download.js';
 
 const UPLOAD_RE = /\.(iso|img)$/i;
+const MAX_ISO_BYTES = 32 * 1024 ** 3;
 
 function safeIsoName(name) {
   const base = path.basename(String(name || 'upload.iso')).replace(/[^a-zA-Z0-9._ ()-]/g, '_');
   return base.slice(-180) || `upload-${Date.now()}.iso`;
+}
+
+function isoNameFromRequest(requested, rawUrl) {
+  const url = parseDownloadUrl(rawUrl);
+  let raw = String(requested || '').trim();
+  if (!raw) {
+    let base = path.basename(url.pathname || '');
+    try {
+      base = decodeURIComponent(base);
+    } catch {
+      /* keep raw basename */
+    }
+    raw = base && base !== '/' ? base : `download-${Date.now()}.iso`;
+  }
+  const name = safeIsoName(raw);
+  const ext = path.extname(name).toLowerCase();
+  if (!ext) return `${name}.iso`;
+  if (!/\.(iso|img)$/.test(ext)) {
+    throw downloadError(400, 'Only .iso and .img files are allowed');
+  }
+  return name;
+}
+
+function uniqueDest(dir, filename) {
+  let dest = path.join(dir, filename);
+  if (!fs.existsSync(dest)) return dest;
+  const ext = path.extname(filename);
+  const stem = filename.slice(0, -ext.length);
+  dest = path.join(dir, `${stem}-${Date.now()}${ext}`);
+  return dest;
 }
 
 export default async function hostRoutes(app) {
@@ -27,7 +59,7 @@ export default async function hostRoutes(app) {
       sshDefaultUser: process.env.USER || os.userInfo().username,
       settings: store.settings,
       limits: {
-        maxIsoUpload: 32 * 1024 ** 3,
+        maxIsoUpload: MAX_ISO_BYTES,
       },
       serverTime: Date.now(),
     };
@@ -78,6 +110,52 @@ export default async function hostRoutes(app) {
       await fsp.rm(dest, { force: true }).catch(() => {});
       log.error('iso', `upload failed: ${err.message}`);
       return reply.code(500).send({ error: `Could not store ISO: ${err.message}` });
+    }
+  });
+
+  app.post('/isos/url', { preHandler: requirePermission('iso.manage') }, async (req, reply) => {
+    const { url, name } = req.body || {};
+    let filename;
+    try {
+      filename = isoNameFromRequest(name, url);
+    } catch (err) {
+      return reply.code(err.statusCode || 400).send({ error: err.message });
+    }
+    const dir = store.settings.isoDir || paths.isos;
+    await fsp.mkdir(dir, { recursive: true });
+    const dest = uniqueDest(dir, filename);
+    const task = store.createTask({
+      kind: 'iso-download',
+      title: `Download ${path.basename(dest)} from URL`,
+      user: req.user.username,
+    });
+    let lastPct = -1;
+    try {
+      const result = await downloadToFile(url, dest, {
+        maxBytes: MAX_ISO_BYTES,
+        onProgress: (received, total) => {
+          if (!total) return;
+          const pct = Math.min(99, Math.floor((received / total) * 100));
+          if (pct === lastPct) return;
+          lastPct = pct;
+          store.updateTask(task, { progress: pct });
+        },
+      });
+      vmManager._isoCount = (await vmManager.scanIsos()).length;
+      store.addEvent({
+        action: 'iso.download',
+        message: `${req.user.username} downloaded ${path.basename(dest)} from URL (${(result.size / 1024 ** 3).toFixed(2)} GB)`,
+        user: req.user.username,
+      });
+      store.taskLog(task, `Saved ${path.basename(dest)} (${(result.size / 1024 ** 3).toFixed(2)} GB)`);
+      store.finishTask(task, 'success', 'ISO downloaded');
+      reply.code(201);
+      return { ok: true, iso: { name: path.basename(dest), path: dest, size: result.size } };
+    } catch (err) {
+      await fsp.rm(dest, { force: true }).catch(() => {});
+      store.finishTask(task, 'error', err.message);
+      log.error('iso', `download failed: ${err.message}`);
+      return reply.code(err.statusCode || 500).send({ error: `Could not download ISO: ${err.message}` });
     }
   });
 

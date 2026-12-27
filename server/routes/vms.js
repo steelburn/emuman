@@ -179,6 +179,14 @@ export default async function vmRoutes(app) {
     return { disk };
   });
 
+  app.post('/:id/disks/url', { preHandler: requirePermission('vm.manage') }, async (req, reply) => {
+    const disk = await vmManager.addDiskFromUrl(req.params.id, req.body || {}, {
+      user: req.user.username,
+    });
+    reply.code(201);
+    return { disk };
+  });
+
   app.delete('/:id/disks/:diskId', { preHandler: requirePermission('vm.manage') }, async (req) => {
     return vmManager.removeDisk(req.params.id, req.params.diskId, {
       deleteFile: req.query?.deleteFile !== '0',

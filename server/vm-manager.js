@@ -10,6 +10,7 @@ import { connectQMP } from './qmp.js';
 import { qgaRequestShutdown } from './agent/qga.js';
 import { store } from './store.js';
 import { log } from './log.js';
+import { downloadToFile } from './download.js';
 import {
   VMS_DIR,
   ISO_DIR,
@@ -1295,6 +1296,107 @@ export class VMManager extends EventEmitter {
       store.addEvent({ action: 'disk.create', message: `${vm.name}: added ${disk.sizeGB} GB disk`, vmId: id, user });
       return disk;
     } catch (err) {
+      store.finishTask(task, 'error', err.message);
+      this.broadcast('task', { task });
+      throw err;
+    }
+  }
+
+  async addDiskFromUrl(id, options = {}, { user = null } = {}) {
+    const vm = this.getVm(id);
+    if (!vm) throw httpError(404, 'Virtual machine not found');
+    const rt = this.runtime(id);
+    const isRunning = ['running', 'paused'].includes(rt.status);
+    const requestedBus = options.bus === 'sata' ? 'sata' : 'virtio';
+    if (isRunning && requestedBus === 'sata') {
+      throw httpError(409, 'Stop the VM before adding a SATA disk');
+    }
+    const task = store.createTask({
+      kind: 'disk-download',
+      title: `Download disk for ${vm.name}`,
+      vmId: id,
+      user,
+    });
+    const diskId = crypto.randomBytes(4).toString('hex');
+    const downloadPath = vmPath(id, `disk-${diskId}.download`);
+    let finalPath = null;
+    let blockNodeAdded = false;
+    let deviceAdded = false;
+    try {
+      await fsp.mkdir(vmDir(id), { recursive: true });
+      let lastPct = -1;
+      const result = await downloadToFile(options.url, downloadPath, {
+        maxBytes: 64 * 1024 ** 3,
+        onProgress: (received, total) => {
+          if (!total) return;
+          const pct = Math.min(99, Math.floor((received / total) * 100));
+          if (pct === lastPct) return;
+          lastPct = pct;
+          store.updateTask(task, { progress: pct });
+        },
+      });
+
+      const info = await this.diskInfo(downloadPath);
+      const format = String(info?.format || '').toLowerCase();
+      const supported = new Set(['qcow2', 'raw', 'vmdk', 'vdi', 'vhdx', 'vpc', 'qed']);
+      if (!info || !supported.has(format)) {
+        throw httpError(400, info ? `Unsupported disk image format "${info.format}"` : 'Downloaded file is not a valid disk image');
+      }
+      const virtualSize = Number(info.virtualSize) || 0;
+      const sizeGB = Math.max(1, Math.ceil(virtualSize / 1024 ** 3));
+      const file = `disk-${diskId}.${format}`;
+      finalPath = vmPath(id, file);
+      await fsp.rename(downloadPath, finalPath);
+      this.diskCache.delete(downloadPath);
+      this.diskCache.delete(finalPath);
+
+      const disk = { id: diskId, file, format, bus: requestedBus, sizeGB };
+      if (isRunning) {
+        const node = `emuman-${diskId}`;
+        try {
+          await rt.qmp.execute('blockdev-add', {
+            node,
+            driver: format,
+            file: { driver: 'file', filename: finalPath },
+          });
+          blockNodeAdded = true;
+          await rt.qmp.execute('device_add', {
+            driver: 'virtio-blk-pci',
+            id: `disk-${diskId}`,
+            drive: node,
+            serial: diskId,
+          });
+          deviceAdded = true;
+        } catch (err) {
+          throw httpError(409, `Could not hot-plug downloaded disk: ${err.message}`);
+        }
+      }
+      vm.disks.push(disk);
+      await this.persist(vm);
+      store.taskLog(
+        task,
+        `${isRunning ? 'Hot-plugged' : 'Attached'} ${file} (${format}, ${(result.size / 1024 ** 3).toFixed(2)} GB downloaded)`,
+      );
+      store.addEvent({
+        action: 'disk.download',
+        message: `${vm.name}: added disk ${file} from URL (${format}, ${sizeGB} GB)`,
+        vmId: id,
+        user,
+      });
+      store.finishTask(task, 'success', isRunning ? 'Disk downloaded and hot-plugged' : 'Disk downloaded and attached');
+      this.broadcast('task', { task });
+      this.broadcast('vms-changed', {});
+      return disk;
+    } catch (err) {
+      if (deviceAdded) {
+        await rt?.qmp?.execute('device_del', { id: `disk-${diskId}` }).catch(() => {});
+      }
+      if (blockNodeAdded) {
+        await rt?.qmp?.execute('blockdev-del', { node: `emuman-${diskId}` }).catch(() => {});
+      }
+      vm.disks = vm.disks.filter((d) => d.id !== diskId);
+      await fsp.rm(finalPath, { force: true }).catch(() => {});
+      await fsp.rm(downloadPath, { force: true }).catch(() => {});
       store.finishTask(task, 'error', err.message);
       this.broadcast('task', { task });
       throw err;

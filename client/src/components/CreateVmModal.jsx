@@ -29,6 +29,7 @@ const EMPTY = {
   isoPath: '',
   firmware: 'bios',
   video: 'std',
+  guestOs: 'linux',
   bootFrom: 'disk',
   netMode: 'user',
   bridge: '',
@@ -93,6 +94,7 @@ export default function CreateVmModal() {
         isoPath: form.isoPath || null,
         firmware: form.firmware,
         video: form.video,
+        guestOs: form.guestOs,
         bootFrom: form.isoPath ? form.bootFrom : 'disk',
         autostart: form.autostart,
         sshUser: form.sshUser,
@@ -286,6 +288,25 @@ export default function CreateVmModal() {
             <div>
               <div className="section-label">System & network</div>
               <div className="form-grid">
+                <Field
+                  label="Guest OS"
+                  hint={form.guestOs === 'macos' ? 'Apple SMC, XHCI USB, vmxnet3 NIC, macOS UEFI firmware' : 'Standard Linux/Windows machine'}
+                >
+                  <Select
+                    value={form.guestOs}
+                    onChange={(guestOs) =>
+                      set(
+                        guestOs === 'macos'
+                          ? { guestOs, firmware: 'efi', cpus: 1, memoryMB: 16384 }
+                          : { guestOs },
+                      )
+                    }
+                    options={[
+                      { value: 'linux', label: 'Linux / Windows' },
+                      { value: 'macos', label: 'macOS (Apple SMC)' },
+                    ]}
+                  />
+                </Field>
                 <Field label="Firmware" hint={efiAvailable ? 'UEFI requires OVMF (detected)' : 'OVMF not detected'}>
                   <Segmented
                     value={form.firmware}

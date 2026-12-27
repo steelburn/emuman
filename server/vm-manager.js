@@ -114,6 +114,17 @@ function detectFirmware() {
   return candidates.filter((c) => fs.existsSync(c.code) && fs.existsSync(c.vars));
 }
 
+/* -------------------------------- macOS guests ------------------------------
+   Apple's firmware/OS expect a very specific machine: an Apple SMC device carrying the
+   public OSK, a CPU model macOS boots on (host passthrough breaks its SMP bring-up),
+   a UEFI firmware pair that passes the boot-time checks, XHCI USB input (macOS has no
+   UHCI/EHCI driver) and a NIC it ships a driver for (vmxnet3). Nothing virtio — macOS
+   has no virtio drivers. Defaults mirror an OSX-KVM/DarwinKVM install; a VM may
+   override cpuModel/osk and point firmwareCode/firmwareVars at its own OVMF build. */
+const MACOS_OSK = 'ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc';
+const MACOS_CPU = 'Skylake-Client,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,-hle,-rtm';
+const MACOS_FIRMWARE_DIR = path.join(paths.data, 'firmware');
+
 export class VMManager extends EventEmitter {
   constructor() {
     super();
@@ -198,6 +209,11 @@ export class VMManager extends EventEmitter {
       machine: vm.machine || 'q35',
       firmware: vm.firmware === 'efi' ? 'efi' : 'bios',
       video: vm.video || 'std',
+      guestOs: vm.guestOs === 'macos' ? 'macos' : 'linux',
+      cpuModel: typeof vm.cpuModel === 'string' ? vm.cpuModel : '',
+      osk: typeof vm.osk === 'string' && vm.osk ? vm.osk : MACOS_OSK,
+      firmwareCode: vm.firmwareCode || null,
+      firmwareVars: vm.firmwareVars || null,
       disks: Array.isArray(vm.disks) ? vm.disks : [],
       cdrom: vm.cdrom || null,
       net: {
@@ -276,6 +292,7 @@ export class VMManager extends EventEmitter {
       cpus: vm.cpus,
       memoryMB: vm.memoryMB,
       firmware: vm.firmware,
+      guestOs: vm.guestOs,
       disks: vm.disks.length,
       diskGB: vm.disks.reduce((sum, d) => sum + (Number(d.sizeGB) || 0), 0),
       cdrom: vm.cdrom,
@@ -425,9 +442,30 @@ export class VMManager extends EventEmitter {
 
   /* --------------------------------- lifecycle ------------------------------ */
 
+  /** UEFI code/vars pair for a VM: per-VM paths, then the macOS firmware dir, then detected. */
+  resolveFirmware(vm) {
+    if (
+      vm.firmwareCode &&
+      vm.firmwareVars &&
+      fs.existsSync(vm.firmwareCode) &&
+      fs.existsSync(vm.firmwareVars)
+    ) {
+      return { code: vm.firmwareCode, vars: vm.firmwareVars };
+    }
+    if (vm.guestOs === 'macos') {
+      const mac = {
+        code: path.join(MACOS_FIRMWARE_DIR, 'OVMF_CODE_4M.fd'),
+        vars: path.join(MACOS_FIRMWARE_DIR, 'OVMF_VARS.fd'),
+      };
+      if (fs.existsSync(mac.code) && fs.existsSync(mac.vars)) return mac;
+    }
+    return this.firmware[0] || null;
+  }
+
   buildQemuArgs(vm, { loadvm = null } = {}) {
     const dir = vmDir(vm.id);
     const run = vmRunDir(vm.id);
+    const macos = vm.guestOs === 'macos';
     // q35's AHCI controller exposes ide.0–ide.5, one device per port.
     const AHCI_PORTS = 6;
     const args = [
@@ -436,7 +474,7 @@ export class VMManager extends EventEmitter {
       '-machine',
       `${vm.machine},accel=${this.kvm ? 'kvm:tcg' : 'tcg'}`,
       '-cpu',
-      this.kvm ? 'host' : 'max',
+      macos ? vm.cpuModel || MACOS_CPU : this.kvm ? 'host' : 'max',
       '-smp',
       String(vm.cpus),
       '-m',
@@ -455,6 +493,11 @@ export class VMManager extends EventEmitter {
       `127.0.0.1:${vm.vncPort - 5900}`,
     ];
 
+    if (macos) {
+      // The SMC key is what makes macOS accept the machine; type=2 is the Mac chassis SMBIOS.
+      args.push('-device', `isa-applesmc,osk=${vm.osk}`, '-smbios', 'type=2');
+    }
+
     if (vm.serialEnabled) {
       args.push(
         '-chardev',
@@ -466,18 +509,30 @@ export class VMManager extends EventEmitter {
       );
     }
 
-    args.push(
-      '-device',
-      'virtio-rng-pci',
-      '-device',
-      'virtio-balloon-pci',
-      '-usb',
-      '-device',
-      'usb-tablet',
-    );
+    if (macos) {
+      // macOS dropped UHCI/EHCI support: keyboard and tablet have to sit on an XHCI bus.
+      args.push(
+        '-device',
+        'qemu-xhci,id=xhci',
+        '-device',
+        'usb-kbd,bus=xhci.0',
+        '-device',
+        'usb-tablet,bus=xhci.0',
+      );
+    } else {
+      args.push(
+        '-device',
+        'virtio-rng-pci',
+        '-device',
+        'virtio-balloon-pci',
+        '-usb',
+        '-device',
+        'usb-tablet',
+      );
+    }
 
-    if (vm.firmware === 'efi' && this.firmware.length > 0) {
-      const fw = this.firmware[0];
+    const fw = this.resolveFirmware(vm);
+    if (vm.firmware === 'efi' && fw) {
       const varsPath = path.join(dir, 'efivars.fd');
       if (!fs.existsSync(varsPath)) {
         fs.copyFileSync(fw.vars, varsPath);
@@ -550,20 +605,27 @@ export class VMManager extends EventEmitter {
       '-netdev',
       netdev,
       '-device',
-      `virtio-net-pci,netdev=net0,mac=${vm.net.mac}`,
+      macos ? `vmxnet3,netdev=net0,mac=${vm.net.mac}` : `virtio-net-pci,netdev=net0,mac=${vm.net.mac}`,
     );
 
-    const videoModel = ['std', 'virtio', 'qxl', 'vmware'].includes(vm.video) ? vm.video : 'std';
-    args.push('-vga', videoModel);
+    if (macos) {
+      // macOS drives the QEMU std VGA (Bochs) device itself; 128 MB is what it needs for the UI.
+      args.push('-device', 'VGA,vgamem_mb=128');
+    } else {
+      const videoModel = ['std', 'virtio', 'qxl', 'vmware'].includes(vm.video) ? vm.video : 'std';
+      args.push('-vga', videoModel);
+    }
 
-    args.push(
-      '-chardev',
-      `socket,id=qga0,path=${qgaSocket(vm.id)},server=on,wait=off`,
-      '-device',
-      'virtio-serial-pci',
-      '-device',
-      `virtserialport,chardev=qga0,name=org.qemu.guest_agent.0`,
-    );
+    if (!macos) {
+      args.push(
+        '-chardev',
+        `socket,id=qga0,path=${qgaSocket(vm.id)},server=on,wait=off`,
+        '-device',
+        'virtio-serial-pci',
+        '-device',
+        `virtserialport,chardev=qga0,name=org.qemu.guest_agent.0`,
+      );
+    }
 
     if (loadvm) args.push('-loadvm', loadvm);
     if (Array.isArray(vm.extraArgs) && vm.extraArgs.length) args.push(...vm.extraArgs);
@@ -999,6 +1061,11 @@ export class VMManager extends EventEmitter {
       machine: 'q35',
       firmware: input.firmware === 'efi' ? 'efi' : 'bios',
       video: ['std', 'virtio', 'qxl', 'vmware'].includes(input.video) ? input.video : 'std',
+      guestOs: input.guestOs === 'macos' ? 'macos' : 'linux',
+      cpuModel: typeof input.cpuModel === 'string' ? input.cpuModel.slice(0, 200) : '',
+      osk: typeof input.osk === 'string' && input.osk ? input.osk.slice(0, 200) : undefined,
+      firmwareCode: input.firmwareCode || null,
+      firmwareVars: input.firmwareVars || null,
       net: {
         mode: input.net?.mode === 'bridge' ? 'bridge' : 'user',
         bridge: String(input.net?.bridge || store.settings.defaultBridge || ''),
@@ -1025,6 +1092,25 @@ export class VMManager extends EventEmitter {
           bus: input.diskBus === 'sata' ? 'sata' : 'virtio',
         });
         store.taskLog(task, `Created disk ${disk.file} (${input.diskGB} GB, ${disk.bus})`);
+      }
+      if (Array.isArray(input.disks)) {
+        // Attach already-existing image files (they must sit in the VM directory). Useful for
+        // guests whose disks are built elsewhere, e.g. an OpenCore ESP + macOS volume pair.
+        for (const raw of input.disks.slice(0, 8)) {
+          const file = path.basename(String(raw?.file || ''));
+          if (!file || !/^[A-Za-z0-9._-]{1,80}$/.test(file)) {
+            throw httpError(400, `Invalid disk file name: ${file || '(empty)'}`);
+          }
+          const bus = raw?.bus === 'sata' ? 'sata' : 'virtio';
+          vm.disks.push({
+            id: crypto.randomBytes(4).toString('hex'),
+            file,
+            format: raw?.format === 'raw' ? 'raw' : 'qcow2',
+            bus,
+            sizeGB: Math.max(0, Math.round(Number(raw?.sizeGB) || 0)),
+          });
+          store.taskLog(task, `Attached disk ${file} (${bus})`);
+        }
       }
       if (input.isoPath) {
         const iso = await this.resolveIso(input.isoPath);
@@ -1070,7 +1156,13 @@ export class VMManager extends EventEmitter {
     if (patch.description !== undefined) vm.description = String(patch.description).slice(0, 500);
 
     const hardwareChange =
-      patch.cpus !== undefined || patch.memoryMB !== undefined || patch.firmware !== undefined;
+      patch.cpus !== undefined ||
+      patch.memoryMB !== undefined ||
+      patch.firmware !== undefined ||
+      patch.guestOs !== undefined ||
+      patch.cpuModel !== undefined ||
+      patch.firmwareCode !== undefined ||
+      patch.firmwareVars !== undefined;
 
     if (hardwareChange && running) {
       throw httpError(409, 'Stop the VM before changing CPU, memory or firmware');
@@ -1081,6 +1173,11 @@ export class VMManager extends EventEmitter {
     if (patch.video !== undefined && ['std', 'virtio', 'qxl', 'vmware'].includes(patch.video)) {
       vm.video = patch.video;
     }
+    if (patch.guestOs !== undefined) vm.guestOs = patch.guestOs === 'macos' ? 'macos' : 'linux';
+    if (patch.cpuModel !== undefined) vm.cpuModel = String(patch.cpuModel).slice(0, 200);
+    if (patch.osk !== undefined) vm.osk = String(patch.osk).slice(0, 200) || MACOS_OSK;
+    if (patch.firmwareCode !== undefined) vm.firmwareCode = patch.firmwareCode || null;
+    if (patch.firmwareVars !== undefined) vm.firmwareVars = patch.firmwareVars || null;
     if (patch.autostart !== undefined) vm.autostart = Boolean(patch.autostart);
     if (patch.bootFrom !== undefined) vm.bootFrom = patch.bootFrom === 'cdrom' ? 'cdrom' : 'disk';
     if (patch.sshUser !== undefined) vm.ssh.user = String(patch.sshUser).slice(0, 32);
